@@ -44,7 +44,8 @@ impl Store {
             source.origin() == self.url.origin() && target.origin() == self.url.origin(),
             "不能跨服务器发布"
         );
-        self.auth(self.client.request(Method::from_bytes(b"MOVE")?, source))
+        self.transport
+            .request(Method::from_bytes(b"MOVE")?, source)
             .header("Destination", target.as_str())
             .header("Overwrite", "F")
             .send()
@@ -55,7 +56,8 @@ impl Store {
 
     async fn put_staging(&self, url: Url, bytes: &[u8]) -> Result<()> {
         let result = self
-            .auth(self.client.put(url.clone()))
+            .transport
+            .request(Method::PUT, url.clone())
             .body(bytes.to_vec())
             .send()
             .await
@@ -175,7 +177,7 @@ impl Store {
     /// Probe files are isolated under a CSPRNG directory and retained for diagnosis.
     /// This runs only during an explicit migration/join, never during ordinary sync.
     pub(super) async fn prepare_compatible(&self) -> Result<()> {
-        for path in ["./", "objects/", "staging/", "probes/"] {
+        for path in ["", "objects/", "staging/", "probes/"] {
             self.collection(path).await?;
         }
         let prefix = format!("probes/compat-{}/", lifecycle::random_id()?);
@@ -185,7 +187,8 @@ impl Store {
         let (_, first) = self.read_at(cas.clone(), 32).await?;
         Validator::parse(TransportProfile::OpaqueMove, &first)?;
         let send = |value: &'static [u8], token: String| {
-            self.auth(self.client.put(cas.clone()))
+            self.transport
+                .request(Method::PUT, cas.clone())
                 .header(reqwest::header::IF_MATCH, token)
                 .body(value)
                 .send()

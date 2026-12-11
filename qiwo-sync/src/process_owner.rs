@@ -1,25 +1,25 @@
 //! PID and creation identity prevent an orphan task surviving PID reuse.
 pub fn stamp(pid: u32) -> Option<String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let fields: Vec<_> = stat[stat.rfind(')')? + 2..].split_whitespace().collect();
-        if matches!(fields.first().copied(), Some("Z" | "X")) {
-            return None;
-        }
+        let started = proc_start(&stat)?;
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-        Some(format!("{}:{}", boot.trim(), fields.get(19)?))
+        Some(format!("{}:{}", boot.trim(), started))
     }
     #[cfg(target_os = "macos")]
     {
         let output = std::process::Command::new("/bin/ps")
-            .args(["-p", &pid.to_string(), "-o", "lstart="])
+            .args(["-p", &pid.to_string(), "-o", "state=,lstart="])
             .env("LC_ALL", "C")
             .env("TZ", "UTC")
             .output()
             .ok()?;
         let text = String::from_utf8(output.stdout).ok()?;
-        (output.status.success() && !text.trim().is_empty()).then(|| text.trim().to_owned())
+        if !output.status.success() {
+            return None;
+        }
+        ps_start(&text).map(str::to_owned)
     }
     #[cfg(target_os = "windows")]
     {
@@ -59,9 +59,44 @@ pub fn stamp(pid: u32) -> Option<String> {
             (alive && ok).then(|| format!("{:08x}{:08x}", created.high, created.low))
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
     {
         let _ = pid;
         None
+    }
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn proc_start(stat: &str) -> Option<&str> {
+    let mut fields = stat.get(stat.rfind(')')? + 2..)?.split_whitespace();
+    match fields.next()? {
+        "Z" | "X" => None,
+        _ => fields.nth(18),
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn ps_start(text: &str) -> Option<&str> {
+    let (state, started) = text.trim().split_once(char::is_whitespace)?;
+    (!state.starts_with('Z') && !started.trim().is_empty()).then(|| started.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn truncated_and_zombie_processes_have_no_stamp() {
+        assert_eq!(proc_start("42 (name)"), None);
+        for state in ["S", "Z", "X"] {
+            let stat = format!("42 (a)b) {state} {} 123", "0 ".repeat(18));
+            assert_eq!(proc_start(&stat), (state == "S").then_some("123"));
+        }
+        assert_eq!(ps_start("Z+ Thu Dec 10"), None);
+        assert_eq!(ps_start("S+   Thu Dec 10"), Some("Thu Dec 10"));
     }
 }

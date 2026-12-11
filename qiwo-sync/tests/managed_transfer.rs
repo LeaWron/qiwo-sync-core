@@ -55,6 +55,7 @@ impl Dav {
                     thread::sleep(Duration::from_millis(2));
                     continue;
                 };
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
@@ -67,7 +68,10 @@ impl Dav {
                     bytes.push(byte[0]);
                 }
                 let header = String::from_utf8(bytes).unwrap();
-                let mut words = header.lines().next().unwrap().split_whitespace();
+                let Some(line) = header.lines().next() else {
+                    continue;
+                };
+                let mut words = line.split_whitespace();
                 let method = words.next().unwrap().to_owned();
                 let path = words
                     .next()
@@ -708,6 +712,7 @@ fn enrollment_and_quarantine_reject_symlinks_without_touching_target() {
 #[tokio::test]
 async fn corrupt_download_and_account_change_preserve_local_content() {
     let dav = Dav::new();
+    dav.put("a.custom.yaml", b"valid first download");
     dav.put("default.custom.yaml", b"cloud");
     let (_, state) = dav.migrate().await;
     let local = Local::new();
@@ -722,6 +727,15 @@ async fn corrupt_download_and_account_change_preserve_local_content() {
     assert_eq!(
         std::fs::read(local.0.join("default.custom.yaml")).unwrap(),
         b"local unsaved"
+    );
+    assert!(
+        local
+            .0
+            .join(".qiwo-sync/managed-staging")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_none()
     );
     let marker = local::enrollment(&local.0).unwrap().unwrap();
     let account = Store::new(&dav.url, "another-account", "rotated-password").unwrap();

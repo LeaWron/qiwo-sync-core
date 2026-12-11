@@ -56,6 +56,7 @@ impl Dav {
                     thread::sleep(Duration::from_millis(1));
                     continue;
                 };
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
@@ -68,7 +69,10 @@ impl Dav {
                     header.push(byte[0]);
                 }
                 let header = String::from_utf8(header).unwrap();
-                let mut words = header.lines().next().unwrap().split_whitespace();
+                let Some(line) = header.lines().next() else {
+                    continue;
+                };
+                let mut words = line.split_whitespace();
                 let method = words.next().unwrap();
                 let path = words
                     .next()
@@ -377,6 +381,13 @@ async fn cleanup_keeps_original_layout_backs_up_both_sides_and_allows_same_id_to
     local.put(".qiwo-sync/manifest.json", &manifest);
     local.put("sync/old/words.userdb.txt", b"local divergent");
     local.put("words.userdb/data", b"learned words");
+    // A stale owner stamp must not prevent cleanup or a subsequent sync.
+    let mut task = qiwo_sync::changes::native_task(&local.0, None, Some("network"), false).unwrap();
+    task.owner_stamp = Some("stale PID generation".into());
+    local.put(
+        ".qiwo-sync/native-task.json",
+        &serde_json::to_vec(&task).unwrap(),
+    );
     let request = local.request(&dav);
     let plan = cleanup::preview(&request, device()).await.unwrap();
     assert_eq!(dav.writes(), 0);

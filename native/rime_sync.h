@@ -32,15 +32,20 @@ static inline int qiwo_rime_has_pending_deployment(RIME_FLAVORED(RimeApi)* api, 
   wchar_t* wide = size > 0 ? (wchar_t*)malloc((size_t)size * sizeof(wchar_t)) : 0;
   if (!wide) { free(path); return True; }
   MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, size);
-  file = _wfopen(wide, L"rb"); free(wide);
+  file = _wfopen(wide, L"rb");
+  int error = errno;
+  free(wide);
 #else
   file = fopen(path, "rb");
+  int error = errno;
 #endif
-  int error = errno; free(path);
+  free(path);
   if (!file) return error == ENOENT ? False : True;
   char json[4097]; size_t bytes = fread(json, 1, sizeof(json) - 1, file);
   int too_large = fgetc(file) != EOF || ferror(file); fclose(file); json[bytes] = 0;
-  if (too_large || !api->config_load_string || !api->config_get_bool || !api->config_close) return True;
+  if (too_large || !RIME_API_AVAILABLE(api, config_load_string)
+      || !RIME_API_AVAILABLE(api, config_get_bool)
+      || !RIME_API_AVAILABLE(api, config_close)) return True;
   RimeConfig config = {0}; Bool pending = True;
   if (!api->config_load_string(&config, json)) return True;
   Bool valid = api->config_get_bool(&config, "hasPendingDeploy", &pending);

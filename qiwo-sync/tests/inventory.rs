@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use qiwo_sync::inventory::{Inventory, inspect};
@@ -39,6 +39,7 @@ impl Server {
                     }
                     Err(e) => panic!("{e}"),
                 };
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
@@ -99,10 +100,7 @@ impl Temp {
         let path = std::env::temp_dir().join(format!(
             "qiwo-inventory-{}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            qiwo_sync::lifecycle::operation_id()
         ));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)

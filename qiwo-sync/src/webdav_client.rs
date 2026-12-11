@@ -1,7 +1,9 @@
+use crate::dav_transport::{
+    DavEndpoint, DavTransport, TimeoutProfile, error_body, read_bounded_body,
+};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use reqwest::Method;
@@ -10,23 +12,9 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// URL policy for a private-settings frontend adapter. Credentials belong in
-/// separate fields, and query/fragment tokens must never land in error output.
+/// Validate a private-settings URL without including credentials in diagnostics.
 pub fn validate_private_settings_url(value: &str) -> Result<()> {
-    let url = reqwest::Url::parse(value)?;
-    anyhow::ensure!(
-        matches!(url.scheme(), "http" | "https")
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "Invalid WebDAV URL"
-    );
-    Ok(())
+    crate::dav_transport::validate_private_settings_url(value).map(drop)
 }
 
 fn propfind() -> Method {
@@ -39,10 +27,9 @@ fn mkcol() -> Method {
 
 #[derive(Clone)]
 pub struct WebDavClient {
-    client: reqwest::Client,
-    base_url: String,
+    transport: DavTransport,
+    endpoint: DavEndpoint,
     known_collections: Arc<Mutex<HashSet<String>>>,
-    credentials: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,42 +40,12 @@ enum CollectionProbe {
 
 impl WebDavClient {
     pub fn new(base_url: &str, username: Option<&str>, password: Option<&str>) -> Result<Self> {
-        // Validate base URL
-        let base = base_url.trim_end_matches('/').to_string();
-        reqwest::Url::parse(&base).context("Invalid remote URL")?;
-
-        // Without these a WebDAV host that accepts the connection and then stops
-        // talking wedges the whole sync forever. Values match the Android Kotlin
-        // client (WebDavClient.kt) so both frontends give up at the same point.
-        let client = reqwest::Client::builder()
-            .user_agent("QiwoSync/1.0")
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .build()?;
-
-        // Credentials go through reqwest's `basic_auth` per request rather than a
-        // hand-rolled Authorization header, which also keeps the password out of
-        // the client's default header map.
-        let credentials = match (username, password) {
-            (Some(u), Some(p)) => Some((u.to_owned(), p.to_owned())),
-            _ => None,
-        };
-
+        let endpoint = DavEndpoint::new(base_url, username.unwrap_or(""))?;
         Ok(Self {
-            client,
-            base_url: format!("{}/", base),
-            known_collections: Arc::new(Mutex::new(HashSet::new())),
-            credentials,
+            endpoint,
+            transport: DavTransport::new(TimeoutProfile::Transfer, username.zip(password))?,
+            known_collections: Arc::default(),
         })
-    }
-
-    /// Starts a request with credentials attached when they were configured.
-    fn request(&self, method: Method, url: &str) -> reqwest::RequestBuilder {
-        let builder = self.client.request(method, url);
-        match &self.credentials {
-            Some((user, password)) => builder.basic_auth(user, Some(password)),
-            None => builder,
-        }
     }
 
     pub async fn ensure_root(&self) -> Result<()> {
@@ -103,8 +60,8 @@ impl WebDavClient {
     /// not a handful of small YAML files. Streaming keeps the footprint at one
     /// buffer regardless of file size, which matters most on the Android side.
     pub async fn put_file(&self, relative_path: &str, local_path: &Path) -> Result<()> {
+        let url = self.build_url(relative_path)?;
         self.ensure_parent_collection(relative_path).await?;
-        let url = self.build_url(relative_path);
 
         let file = fs::File::open(local_path)
             .await
@@ -115,28 +72,39 @@ impl WebDavClient {
 
         let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
         let resp = self
-            .request(Method::PUT, &url)
+            .transport
+            .request(Method::PUT, url.clone())
             .header(reqwest::header::CONTENT_LENGTH, length)
             .body(body)
             .send()
             .await?;
 
-        ensure_success(resp, &url)
+        ensure_success(resp, url.as_str())
     }
 
     /// Upload bytes.
     pub async fn put_bytes(&self, relative_path: &str, bytes: Vec<u8>) -> Result<()> {
+        let url = self.build_url(relative_path)?;
         self.ensure_parent_collection(relative_path).await?;
-        let url = self.build_url(relative_path);
-        let resp = self.request(Method::PUT, &url).body(bytes).send().await?;
+        let resp = self
+            .transport
+            .request(Method::PUT, url.clone())
+            .body(bytes)
+            .send()
+            .await?;
 
-        ensure_success(resp, &url)
+        ensure_success(resp, url.as_str())
     }
 
-    /// Download bytes. Returns None if 404.
+    /// Download up to 64 MiB into memory. Returns None if 404.
+    /// Use `download_file` to stream larger files to disk.
     pub async fn get_bytes(&self, relative_path: &str) -> Result<Option<Vec<u8>>> {
-        let url = self.build_url(relative_path);
-        let resp = self.request(Method::GET, &url).send().await?;
+        let url = self.build_url(relative_path)?;
+        let resp = self
+            .transport
+            .request(Method::GET, url.clone())
+            .send()
+            .await?;
 
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -144,11 +112,21 @@ impl WebDavClient {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("GET {} failed: HTTP {} {}", url, status.as_u16(), body);
+            let body = error_body(resp).await;
+            return Err(HttpFailure(format!(
+                "GET {} failed: HTTP {} {}",
+                url,
+                status.as_u16(),
+                body
+            ))
+            .into());
         }
 
-        Ok(Some(resp.bytes().await?.to_vec()))
+        Ok(Some(
+            read_bounded_body(resp, crate::lifecycle::store::MAX_OBJECT_BYTES)
+                .await
+                .map_err(|e| e.message("下载对象超过大小限制", "下载对象读取中断"))?,
+        ))
     }
 
     /// Download a remote file to local path.
@@ -158,11 +136,20 @@ impl WebDavClient {
     /// would otherwise leave a truncated `default.custom.yaml` — or a truncated
     /// user dictionary snapshot — in the live Rime directory.
     pub async fn download_file(&self, relative_path: &str, target: &Path) -> Result<()> {
-        let url = self.build_url(relative_path);
-        let resp = self.request(Method::GET, &url).send().await?;
+        let url = self.build_url(relative_path)?;
+        let resp = self
+            .transport
+            .request(Method::GET, url.clone())
+            .send()
+            .await?;
 
         if !resp.status().is_success() {
-            anyhow::bail!("GET {} failed: HTTP {}", url, resp.status().as_u16());
+            return Err(HttpFailure(format!(
+                "GET {} failed: HTTP {}",
+                url,
+                resp.status().as_u16()
+            ))
+            .into());
         }
 
         if let Some(parent) = target.parent() {
@@ -171,13 +158,9 @@ impl WebDavClient {
 
         let staging = staging_path(target);
 
-        match stream_then_rename(resp, &staging, target).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = fs::remove_file(&staging).await;
-                Err(e).with_context(|| format!("writing {}", target.display()))
-            }
-        }
+        stream_then_rename(resp, &staging, target)
+            .await
+            .with_context(|| format!("writing {}", target.display()))
     }
 
     // ---- internal helpers ----
@@ -199,14 +182,9 @@ impl WebDavClient {
         self.ensure_collection(parent).await
     }
 
-    fn build_url(&self, relative_path: &str) -> String {
-        let path = crate::paths::normalize_relative(relative_path);
-        let encoded = path
-            .split('/')
-            .map(urlencoding)
-            .collect::<Vec<_>>()
-            .join("/");
-        format!("{}{}", self.base_url, encoded)
+    fn build_url(&self, relative_path: &str) -> Result<reqwest::Url> {
+        self.endpoint
+            .url_for(&crate::paths::normalize_relative(relative_path), false)
     }
 
     async fn ensure_collection(&self, relative_path: &str) -> Result<()> {
@@ -253,14 +231,11 @@ impl WebDavClient {
     }
 
     async fn probe_collection(&self, relative_path: &str) -> Result<CollectionProbe> {
-        let url = if relative_path.is_empty() {
-            self.base_url.clone()
-        } else {
-            self.build_url(relative_path)
-        };
+        let url = self.build_url(relative_path)?;
 
         let resp = self
-            .request(propfind(), &url)
+            .transport
+            .request(propfind(), url.clone())
             .header("Depth", "0")
             .send()
             .await?;
@@ -272,38 +247,36 @@ impl WebDavClient {
                 Ok(CollectionProbe::Missing)
             }
             _ => {
-                let body = resp.text().await.unwrap_or_default();
-                anyhow::bail!(
+                let body = error_body(resp).await;
+                Err(HttpFailure(format!(
                     "PROPFIND {} failed: HTTP {} {}",
                     url,
                     status_code.as_u16(),
                     body
-                )
+                ))
+                .into())
             }
         }
     }
 
     async fn mkcol(&self, relative_path: &str) -> Result<()> {
-        let url = if relative_path.is_empty() {
-            self.base_url.clone()
-        } else {
-            self.build_url(relative_path)
-        };
+        let url = self.build_url(relative_path)?;
 
-        let resp = self.request(mkcol(), &url).send().await?;
+        let resp = self.transport.request(mkcol(), url.clone()).send().await?;
 
         let status_code = resp.status();
         match status_code {
             StatusCode::CREATED | StatusCode::OK | StatusCode::NO_CONTENT => Ok(()),
-            StatusCode::METHOD_NOT_ALLOWED | StatusCode::CONFLICT => Ok(()),
+            StatusCode::METHOD_NOT_ALLOWED => Ok(()),
             _ => {
-                let body = resp.text().await.unwrap_or_default();
-                anyhow::bail!(
+                let body = error_body(resp).await;
+                Err(HttpFailure(format!(
                     "MKCOL {} failed: HTTP {} {}",
                     url,
                     status_code.as_u16(),
                     body
-                )
+                ))
+                .into())
             }
         }
     }
@@ -335,7 +308,17 @@ async fn stream_then_rename(
     staging: &Path,
     target: &Path,
 ) -> Result<()> {
-    let mut file = fs::File::create(staging).await?;
+    // Synchronous open/rename keep file ownership unambiguous if the transfer
+    // future is cancelled. The large writes and flush still use async I/O.
+    struct Partial<'a>(&'a Path);
+    impl Drop for Partial<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+    let file = std::fs::File::create(staging)?;
+    let _partial = Partial(staging);
+    let mut file = fs::File::from_std(file);
     while let Some(chunk) = resp.chunk().await? {
         file.write_all(&chunk).await?;
     }
@@ -343,8 +326,28 @@ async fn stream_then_rename(
     file.sync_all().await?;
     drop(file);
 
-    fs::rename(staging, target).await?;
+    std::fs::rename(staging, target)?;
     Ok(())
+}
+
+#[derive(Debug)]
+struct HttpFailure(String);
+impl std::fmt::Display for HttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for HttpFailure {}
+
+/// Diagnostics safe for the private-settings CLI (HTTP bodies may contain secrets).
+pub fn private_diagnostic(error: &anyhow::Error) -> String {
+    if error.is::<HttpFailure>() || error.is::<reqwest::Error>() {
+        "WebDAV sync failed; check connectivity and credentials".into()
+    } else if error.is::<serde_json::Error>() {
+        "Invalid sync manifest or state file".into()
+    } else {
+        error.to_string()
+    }
 }
 
 fn ensure_success(resp: reqwest::Response, url: &str) -> Result<()> {
@@ -352,23 +355,13 @@ fn ensure_success(resp: reqwest::Response, url: &str) -> Result<()> {
     if status.is_success() {
         Ok(())
     } else {
-        anyhow::bail!("Request to {} failed: HTTP {}", url, status.as_u16())
+        Err(HttpFailure(format!(
+            "Request to {} failed: HTTP {}",
+            url,
+            status.as_u16()
+        ))
+        .into())
     }
-}
-
-fn urlencoding(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                result.push(b as char);
-            }
-            _ => {
-                result.push_str(&format!("%{:02X}", b));
-            }
-        }
-    }
-    result
 }
 
 #[cfg(test)]
@@ -453,6 +446,25 @@ mod tests {
         });
 
         (base_url, requests, handle)
+    }
+
+    #[test]
+    fn conflicting_collection_is_reprobed() {
+        let (url, _, server) = start_server(4, |r| if r.method == "PROPFIND" { 404 } else { 409 });
+        let client = WebDavClient::new(&url, None, None).unwrap();
+        block_on(async {
+            for _ in 0..2 {
+                assert!(
+                    client
+                        .ensure_root()
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("409")
+                );
+            }
+        });
+        server.join().unwrap();
     }
 
     #[test]

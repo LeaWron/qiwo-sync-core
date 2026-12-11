@@ -265,16 +265,11 @@ pub fn state(root: &Path) -> Result<PendingState> {
         ..Default::default()
     };
     result.native_task = native_state(root)?;
-    if let Some(task) = &mut result.native_task {
-        let active = !matches!(task.phase.as_str(), "succeeded" | "failed" | "cancelled");
-        if active
-            && task
-                .owner_pid
-                .zip(task.owner_stamp.as_ref())
-                .is_none_or(|(pid, stamp)| crate::process_owner::stamp(pid).as_ref() != Some(stamp))
-        {
-            task.phase = "interrupted".into();
-        }
+    if let Some(task) = &mut result.native_task
+        && !terminal(&task.phase)
+        && !native_active(task)
+    {
+        task.phase = "interrupted".into();
     }
     for mut change in records::<AppliedChange>(root, EVENTS)? {
         ensure!(
@@ -467,6 +462,18 @@ pub fn claim_deploy_notification(root: &Path) -> Result<usize> {
     Ok(files.len())
 }
 const NATIVE: &str = ".qiwo-sync/native-task.json";
+fn terminal(phase: &str) -> bool {
+    matches!(phase, "succeeded" | "failed" | "cancelled")
+}
+
+pub fn native_active(task: &NativeTask) -> bool {
+    !terminal(&task.phase)
+        && task
+            .owner_pid
+            .zip(task.owner_stamp.as_ref())
+            .is_some_and(|(pid, stamp)| crate::process_owner::stamp(pid).as_ref() == Some(stamp))
+}
+
 pub fn native_state(root: &Path) -> Result<Option<NativeTask>> {
     if !local::safe_path(root, NATIVE)?.exists() {
         return Ok(None);
@@ -509,18 +516,8 @@ pub fn native_task_owned(
             task
         } else {
             if let Some(existing) = native_state(root)? {
-                let active = !matches!(
-                    existing.phase.as_str(),
-                    "succeeded" | "failed" | "cancelled"
-                );
-                let owner_alive = existing
-                    .owner_pid
-                    .zip(existing.owner_stamp.as_ref())
-                    .is_some_and(|(pid, stamp)| {
-                        crate::process_owner::stamp(pid).as_ref() == Some(stamp)
-                    });
                 ensure!(
-                    !active || !owner_alive,
+                    !native_active(&existing),
                     "Another native task is still running"
                 );
             }
@@ -561,6 +558,10 @@ pub fn native_task_owned(
                 ),
                 "Invalid native phase"
             );
+            ensure!(
+                !terminal(&task.phase) || terminal(phase),
+                "Native task already finished"
+            );
             if matches!(phase, "failed" | "cancelled") {
                 task.error_stage = Some(task.phase.clone());
             }
@@ -579,6 +580,13 @@ pub fn native_task_owned(
             )?;
         }
         local::atomic_write(root, NATIVE, &serde_json::to_vec(&task)?)?;
+        if terminal(&task.phase) {
+            let marker = local::safe_path(root, &format!(".qiwo-sync/native-cancel/{}", task.id))?;
+            match fs::remove_file(marker) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => (),
+            }
+        }
         Ok(task)
     })();
     file.unlock()?;

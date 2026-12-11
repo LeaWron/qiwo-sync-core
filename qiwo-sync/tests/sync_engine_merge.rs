@@ -20,6 +20,9 @@ use qiwo_sync::types::{Frontend, SyncMode, SyncRequest};
 #[derive(Default)]
 struct Store {
     files: HashMap<String, Vec<u8>>,
+    gets: Vec<String>,
+    fail_manifest_put: bool,
+    wait_before_missing: Option<PathBuf>,
 }
 
 /// Tracks how many PUTs are being served at the same moment, so a test can show
@@ -173,10 +176,25 @@ fn handle_conn(mut stream: TcpStream, store: &Arc<Mutex<Store>>, gauge: &PutGaug
         .trim_start_matches('/')
         .to_string();
 
+    if method == "GET" {
+        store.lock().unwrap().gets.push(key.clone());
+    }
+    if key == "missing.custom.yaml" {
+        let wait = store.lock().unwrap().wait_before_missing.clone();
+        if let Some(path) = wait {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !path.exists() && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
     let (status, payload): (u16, Vec<u8>) = match method.as_str() {
         // Every collection is reported as existing so the engine never MKCOLs.
         "PROPFIND" => (207, Vec::new()),
         "MKCOL" => (201, Vec::new()),
+        "PUT" if key == ".qiwo-sync-manifest.json" && store.lock().unwrap().fail_manifest_put => {
+            (503, Vec::new())
+        }
         "PUT" => {
             gauge.enter();
             // A short hold makes overlap observable; without it a fast local
@@ -232,26 +250,30 @@ fn read(dir: &Path, relative: &str) -> String {
 }
 
 fn run(mode: SyncMode, user_dir: &Path, base_url: &str) -> qiwo_sync::types::SyncSummary {
-    let request = SyncRequest {
-        frontend: Frontend::Weasel,
-        rime_user_dir: user_dir.to_path_buf(),
-        remote_url: Some(base_url.to_string()),
-        username: None,
-        password: None,
-        device_id: "test-device".into(),
-        mode,
-        frost_dir: None,
-        dry_run: false,
-    };
+    execute(request(mode, user_dir, base_url, "test-device")).unwrap()
+}
 
+fn execute(request: SyncRequest) -> anyhow::Result<qiwo_sync::types::SyncSummary> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(SyncEngine::new().execute(request))
-        .expect("sync succeeded")
 }
 
+fn request(mode: SyncMode, user_dir: &Path, base_url: &str, device: &str) -> SyncRequest {
+    SyncRequest {
+        frontend: Frontend::Weasel,
+        rime_user_dir: user_dir.to_path_buf(),
+        remote_url: Some(base_url.to_string()),
+        username: None,
+        password: None,
+        device_id: device.into(),
+        mode,
+        frost_dir: None,
+        dry_run: false,
+    }
+}
 // ---------------------------------------------------------------------- tests
 
 #[test]
@@ -394,6 +416,7 @@ fn remote_only_file_is_downloaded() {
 fn partially_failed_download_keeps_actual_configuration_changes_pending() {
     let dav = DavStub::start();
     let user_dir = temp_dir("partial-change");
+    dav.store.lock().unwrap().wait_before_missing = Some(user_dir.join("default.custom.yaml"));
     dav.put("default.custom.yaml", "applied\n");
     dav.put(
         ".qiwo-sync-manifest.json",
@@ -583,4 +606,85 @@ fn manifest_json(files: &[(&str, &str)]) -> String {
         "files": entries,
     })
     .to_string()
+}
+
+#[test]
+fn normalized_device_owns_snapshots_during_prune_and_publish() {
+    for (name, safe, mode) in [
+        ("DESKTOP-ABC", "desktop-abc", SyncMode::Push),
+        ("MacBook Pro", "macbook-pro", SyncMode::Sync),
+    ] {
+        let root = temp_dir("identity");
+        let dav = DavStub::start();
+        dav.put(".qiwo-sync-manifest.json", &manifest_json(&[]));
+        let path = format!("sync/{safe}/dict.userdb.txt");
+        write(&root, &path, "own");
+        execute(request(mode, &root, &dav.base_url, name)).unwrap();
+        assert_eq!(read(&root, &path), "own");
+        assert_eq!(dav.manifest_paths(), [path]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn failed_manifest_upload_preserves_local_baseline() {
+    let root = temp_dir("baseline");
+    let dav = DavStub::start();
+    let previous = manifest_json(&[]);
+    write(&root, ".qiwo-sync/manifest.json", &previous);
+    dav.store.lock().unwrap().fail_manifest_put = true;
+    assert!(
+        execute(request(SyncMode::Push, &root, &dav.base_url, "test-device"))
+            .unwrap_err()
+            .to_string()
+            .contains("503")
+    );
+    assert_eq!(read(&root, ".qiwo-sync/manifest.json"), previous);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_apply_cleans_download() {
+    let root = temp_dir("apply");
+    let dav = DavStub::start();
+    let files = [("a.custom.yaml", "bad")];
+    dav.put(".qiwo-sync-manifest.json", &manifest_json(&files));
+    for (name, body) in files {
+        dav.put(name, body);
+    }
+    std::fs::create_dir(root.join("a.custom.yaml")).unwrap();
+    assert!(execute(request(SyncMode::Pull, &root, &dav.base_url, "test-device")).is_err());
+    assert!(
+        root.join(".qiwo-sync/downloads")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn first_failed_transfer_stops_polling_queued_files() {
+    let root = temp_dir("fail-fast");
+    let dav = DavStub::start();
+    let files = [
+        "a.custom.yaml",
+        "b.custom.yaml",
+        "c.custom.yaml",
+        "d.custom.yaml",
+        "e.custom.yaml",
+    ]
+    .map(|path| (path, "missing"));
+    dav.put(".qiwo-sync-manifest.json", &manifest_json(&files));
+    assert!(execute(request(SyncMode::Pull, &root, &dav.base_url, "device")).is_err());
+    assert!(
+        !dav.store
+            .lock()
+            .unwrap()
+            .gets
+            .iter()
+            .any(|p| p == "e.custom.yaml")
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }

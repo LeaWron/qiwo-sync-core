@@ -106,12 +106,17 @@ async fn execute_plan(
     webdav: &WebDavClient,
     plan: &[TransferAction],
 ) -> Result<()> {
-    use futures_util::stream::StreamExt;
+    use futures_util::stream::TryStreamExt;
+    let actor = crate::installation::installed_device_id(rime_user_dir)?;
+    // Wait for already-started blocking commits before releasing the operation lock.
+    let commits = std::sync::Arc::new(tokio::sync::Semaphore::new(TRANSFER_CONCURRENCY));
     let jobs = plan
         .iter()
         .cloned()
         .map(|action| {
             let rime_user_dir = rime_user_dir.to_owned();
+            let commits = commits.clone();
+            let actor = actor.clone();
             let webdav = webdav.clone();
             async move {
                 match &action {
@@ -119,31 +124,40 @@ async fn execute_plan(
                         webdav.put_file(path, &rime_user_dir.join(path)).await
                     }
                     TransferAction::Download(path) | TransferAction::ResolveConflict(path) => {
-                        let actor = crate::installation::installed_device_id(&rime_user_dir)?;
                         let staging = crate::lifecycle::local::safe_path(
                             &rime_user_dir,
                             &format!(".qiwo-sync/downloads/{}", crate::lifecycle::random_id()?),
                         )?;
-                        if matches!(action, TransferAction::ResolveConflict(_)) {
-                            backup_local_file(&rime_user_dir, path).await?;
-                        }
+                        let conflict = matches!(action, TransferAction::ResolveConflict(_));
+                        let permit = commits.acquire_owned().await?;
                         webdav.download_file(path, &staging).await?;
-                        // No await between the durable intent and local replacement.
-                        crate::changes::apply(&rime_user_dir, path, Some(&staging), &actor)?;
+                        let path = path.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let result = (|| {
+                                if conflict {
+                                    backup_local_file_blocking(&rime_user_dir, &path)?;
+                                }
+                                crate::changes::apply(&rime_user_dir, &path, Some(&staging), &actor)
+                            })();
+                            if result.is_err() {
+                                let _ = std::fs::remove_file(staging);
+                            }
+                            result
+                        })
+                        .await??;
                         Ok(())
                     }
                 }
             }
         })
-        .collect::<Vec<_>>();
-    let outcomes = futures_util::stream::iter(jobs)
-        .buffer_unordered(TRANSFER_CONCURRENCY)
-        .collect::<Vec<Result<()>>>()
+        .map(Ok::<_, anyhow::Error>);
+    let result = futures_util::stream::iter(jobs)
+        .try_buffer_unordered(TRANSFER_CONCURRENCY)
+        .try_for_each(|()| async { Ok(()) })
         .await;
-    for outcome in outcomes {
-        outcome?;
-    }
-    Ok(())
+    let _finished = commits.acquire_many(TRANSFER_CONCURRENCY as u32).await?;
+    result
 }
 
 /// Returns `base` with its in-scope entries replaced by those from `updates`.
@@ -185,7 +199,8 @@ impl SyncEngine {
         }
     }
 
-    pub async fn execute(&self, request: SyncRequest) -> Result<SyncSummary> {
+    pub async fn execute(&self, mut request: SyncRequest) -> Result<SyncSummary> {
+        request.device_id = crate::installation::safe_device_id(&request.device_id);
         let _guard = if request.dry_run {
             None
         } else {
@@ -194,7 +209,7 @@ impl SyncEngine {
         if !request.dry_run
             && let Some(task) = crate::changes::native_state(&request.rime_user_dir)?
         {
-            let active = !matches!(task.phase.as_str(), "succeeded" | "failed" | "cancelled");
+            let active = crate::changes::native_active(&task);
             anyhow::ensure!(
                 !active
                     || (task.phase == "network"
@@ -569,7 +584,8 @@ fn scan_dir(
             .to_string_lossy()
             .replace('\\', "/");
 
-        if path.is_dir() {
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
             // Pruning matters: `build/` holds the compiled prism and table files,
             // `*.userdb/` the LevelDB store, and a directory left over from the
             // old init-frost behaviour can still hold 153 MB. None of it can ever
@@ -577,7 +593,7 @@ fn scan_dir(
             if selector.should_descend(&relative) {
                 scan_dir(base, &path, selector, entries)?;
             }
-        } else if selector.should_sync(&relative) {
+        } else if kind.is_file() && selector.should_sync(&relative) {
             let meta = entry.metadata()?;
             let sha256 = sha256_file(&path)?;
             let last_write_utc = chrono::DateTime::from(
@@ -644,14 +660,11 @@ async fn read_local_manifest(request: &SyncRequest) -> Result<SyncManifest> {
 }
 
 async fn write_local_manifest(request: &SyncRequest, manifest: &SyncManifest) -> Result<()> {
-    let path = local_manifest_path(&request.rime_user_dir);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).await?;
-    }
-
-    let json = serde_json::to_vec_pretty(manifest)?;
-    fs::write(&path, json).await?;
-    Ok(())
+    crate::lifecycle::local::atomic_write(
+        &request.rime_user_dir,
+        &format!("{STATE_DIR}/{LOCAL_MANIFEST}"),
+        &serde_json::to_vec_pretty(manifest)?,
+    )
 }
 
 async fn read_remote_manifest(webdav: &WebDavClient) -> Result<SyncManifest> {
@@ -663,9 +676,17 @@ async fn read_remote_manifest(webdav: &WebDavClient) -> Result<SyncManifest> {
     // Same reasoning as the local baseline — treating a truncated or half-written
     // remote manifest as empty would republish it with only this device's view,
     // dropping every file another device had uploaded.
-    serde_json::from_slice(&data).with_context(|| {
+    let manifest: SyncManifest = serde_json::from_slice(&data).with_context(|| {
         format!("remote sync manifest is corrupt: {REMOTE_MANIFEST} — delete it on the server to re-publish")
-    })
+    })?;
+    anyhow::ensure!(
+        manifest
+            .files
+            .iter()
+            .all(|(key, entry)| crate::inventory::valid_path(key) && key == &entry.relative_path),
+        "Invalid remote manifest path"
+    );
+    Ok(manifest)
 }
 
 async fn write_manifests(
@@ -678,10 +699,9 @@ async fn write_manifests(
         return Ok(());
     }
 
-    write_local_manifest(request, local).await?;
     let json = serde_json::to_vec_pretty(remote)?;
     webdav.put_bytes(REMOTE_MANIFEST, json).await?;
-    Ok(())
+    write_local_manifest(request, local).await
 }
 
 fn create_manifest(request: &SyncRequest, files: HashMap<String, SyncFileEntry>) -> SyncManifest {
@@ -698,24 +718,17 @@ fn create_manifest(request: &SyncRequest, files: HashMap<String, SyncFileEntry>)
 ///
 /// On a blocking thread for the same reason as the scan: a conflicting user
 /// dictionary snapshot can be several megabytes.
-async fn backup_local_file(rime_user_dir: &Path, relative_path: &str) -> Result<()> {
-    let dir = rime_user_dir.to_path_buf();
-    let relative = relative_path.to_owned();
-    tokio::task::spawn_blocking(move || backup_local_file_blocking(&dir, &relative)).await?
-}
-
 fn backup_local_file_blocking(rime_user_dir: &Path, relative_path: &str) -> Result<()> {
-    let src = rime_user_dir.join(relative_path);
+    let src = crate::lifecycle::local::safe_path(rime_user_dir, relative_path)?;
     if !src.exists() {
         return Ok(());
     }
 
     let timestamp = Utc::now().format("%Y%m%d%H%M%S").to_string();
-    let backup_path = rime_user_dir
-        .join(STATE_DIR)
-        .join(BACKUP_DIR)
-        .join(&timestamp)
-        .join(relative_path);
+    let backup_path = crate::lifecycle::local::safe_path(
+        rime_user_dir,
+        &format!("{STATE_DIR}/{BACKUP_DIR}/{timestamp}/{relative_path}"),
+    )?;
 
     if let Some(parent) = backup_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -730,6 +743,14 @@ fn backup_local_file_blocking(rime_user_dir: &Path, relative_path: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_rejects_parent_segments_even_for_missing_source() {
+        assert!(
+            backup_local_file_blocking(&std::env::temp_dir(), "sync/../../../evil.custom.yaml")
+                .is_err()
+        );
+    }
 
     fn entry(path: &str, sha: &str) -> (String, SyncFileEntry) {
         (

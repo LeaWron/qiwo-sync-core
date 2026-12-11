@@ -6,7 +6,7 @@
 /// ~44 MB of redistributable data per device for no benefit — and it
 /// contradicts the project rule that the main dictionary is distributed, not
 /// synced. What the user actually authors lives in `*.custom.yaml`,
-/// `custom_phrase.txt` and the `sync/` snapshots.
+/// `custom_phrase.txt`, `qiwo_fuzzy_enabled.yaml` and the `sync/` snapshots.
 ///
 /// Editing `cn_dicts/` or `opencc/` directly is an advanced move and is the
 /// user's own to manage; `*.custom.yaml` is Rime's supported customisation
@@ -17,7 +17,7 @@
 pub struct FileSelector;
 
 impl FileSelector {
-    const INCLUDED_EXACT: &'static [&'static str] = &["custom_phrase.txt"];
+    const INCLUDED_EXACT: &'static [&'static str] = &["custom_phrase.txt", "qiwo_fuzzy_enabled.yaml"];
     const INCLUDED_EXTENSIONS: &'static [&'static str] = &[".custom.yaml"];
     const INCLUDED_DIRECTORIES: &'static [&'static str] = &["sync/"];
     const EXCLUDED_DIRECTORIES: &'static [&'static str] = &[".git/", ".qiwo-sync/", "build/"];
@@ -31,7 +31,10 @@ impl FileSelector {
         &["user.yaml", "installation.yaml", "qiwo-corrector-debug.txt"];
 
     pub fn should_sync(&self, relative_path: &str) -> bool {
-        let path = crate::paths::normalize_relative(relative_path);
+        let path = relative_path.replace('\\', "/");
+        if !crate::inventory::valid_path(&path) {
+            return false;
+        }
         let lower = path.to_lowercase();
         if Self::EXCLUDED_FILES.contains(&lower.rsplit('/').next().unwrap_or(&lower)) {
             return false;
@@ -148,6 +151,7 @@ mod tests {
     fn test_should_sync_exact_files() {
         let fs = FileSelector;
         assert!(fs.should_sync("custom_phrase.txt"));
+        assert!(fs.should_sync("qiwo_fuzzy_enabled.yaml"));
         assert!(fs.should_sync("rime_frost.custom.yaml"));
         assert!(fs.should_sync("symbols.custom.yaml"));
     }

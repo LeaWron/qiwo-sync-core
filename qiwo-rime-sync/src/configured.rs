@@ -114,7 +114,7 @@ pub async fn run(args: &Args) -> i32 {
             let path = format!(".qiwo-sync/managed-requests/{id}.json");
             let result: Result<(), String> = async {
                 let bytes = local::read(&request.rime_user_dir, &path, 4 * 1024 * 1024)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| qiwo_sync::webdav_client::private_diagnostic(&e))?;
                 let job: Job = serde_json::from_slice(&bytes)
                     .map_err(|_| "Invalid management request".to_string())?;
                 if !matches!(job, Job::CleanupResiduals { .. }) {
@@ -122,7 +122,7 @@ pub async fn run(args: &Args) -> i32 {
                 }
                 qiwo_sync::lifecycle::job::run(&request, &job)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| qiwo_sync::webdav_client::private_diagnostic(&e))
             }
             .await;
             let reply = serde_json::json!({"ok":result.is_ok(), "message":result.as_ref().err()});
@@ -131,7 +131,7 @@ pub async fn run(args: &Args) -> i32 {
                 &format!(".qiwo-sync/managed-requests/{id}.result.json"),
                 &serde_json::to_vec(&reply).unwrap(),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| qiwo_sync::webdav_client::private_diagnostic(&e))?;
             result?;
             return Ok(qiwo_sync::types::SyncSummary::new(
                 request.mode,
@@ -139,18 +139,26 @@ pub async fn run(args: &Args) -> i32 {
                 &request.device_id,
             ));
         }
+        let guard = if args.native_managed {
+            Some(
+                qiwo_sync::operation::Guard::acquire(&request.rime_user_dir)
+                    .map_err(|e| qiwo_sync::webdav_client::private_diagnostic(&e))?,
+            )
+        } else {
+            None
+        };
         let enrolled = local::enrollment(&request.rime_user_dir)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| qiwo_sync::webdav_client::private_diagnostic(&e))?
             .is_some();
         if args.prepare_managed {
             if enrolled {
                 transfer::prepare(&request)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| qiwo_sync::webdav_client::private_diagnostic(&e))?;
             } else {
                 qiwo_sync::cleanup::prune_foreign_cache(&request)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| qiwo_sync::webdav_client::private_diagnostic(&e))?;
             }
             return Ok(qiwo_sync::types::SyncSummary::new(
                 request.mode,
@@ -159,12 +167,15 @@ pub async fn run(args: &Args) -> i32 {
             ));
         }
         if enrolled && args.native_managed {
-            transfer::execute(&request).await.map_err(|e| e.to_string())
+            transfer::execute(&request)
+                .await
+                .map_err(|e| qiwo_sync::webdav_client::private_diagnostic(&e))
         } else {
+            drop(guard);
             SyncEngine::new()
                 .execute(request)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| qiwo_sync::webdav_client::private_diagnostic(&e))
         }
     }
     .await;
@@ -178,8 +189,8 @@ pub async fn run(args: &Args) -> i32 {
         }
         // The caller gets a stable status without exposing server-provided
         // response bodies or secrets. Existing CLI commands retain diagnostics.
-        Err(_) => {
-            eprintln!("WebDAV sync failed; check connectivity and credentials");
+        Err(message) => {
+            eprintln!("{message}");
             4
         }
     }

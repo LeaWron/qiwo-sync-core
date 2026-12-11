@@ -28,6 +28,7 @@ fn serve(replies: Vec<Reply>) -> (String, thread::JoinHandle<()>) {
                 assert!(Instant::now() < deadline, "expected request did not arrive");
                 thread::sleep(Duration::from_millis(2));
             };
+            socket.set_nonblocking(false).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();

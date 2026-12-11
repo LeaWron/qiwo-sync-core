@@ -1,16 +1,14 @@
+use crate::dav_transport::{DavEndpoint, DavTransport, TimeoutProfile, read_bounded_body};
 use anyhow::{Result, anyhow, ensure};
-use reqwest::{Client, Method, StatusCode, Url};
-use std::time::Duration;
+use reqwest::{Method, StatusCode};
 
 pub(super) struct Read {
     pub bytes: Vec<u8>,
     pub etag: Option<String>,
 }
 pub(super) struct Dav {
-    client: Client,
-    root: Url,
-    username: String,
-    password: String,
+    transport: DavTransport,
+    endpoint: DavEndpoint,
 }
 impl Dav {
     pub fn new(request: &crate::types::SyncRequest) -> Result<Self> {
@@ -18,57 +16,31 @@ impl Dav {
             .remote_url
             .as_deref()
             .ok_or_else(|| anyhow!("缺少同步地址"))?;
-        let mut root = Url::parse(url)?;
-        ensure!(
-            matches!(root.scheme(), "http" | "https")
-                && root.host_str().is_some()
-                && root.username().is_empty()
-                && root.password().is_none()
-                && root.query().is_none()
-                && root.fragment().is_none(),
-            "同步地址无效"
-        );
-        root.path_segments_mut()
-            .map_err(|_| anyhow!("同步地址无效"))?
-            .pop_if_empty()
-            .push("");
+        let username = request.username.as_deref().unwrap_or("");
+        let endpoint = DavEndpoint::new(url, username).map_err(|_| anyhow!("同步地址无效"))?;
+        let transport = DavTransport::new(
+            TimeoutProfile::Metadata,
+            (!username.is_empty()).then_some((username, request.password.as_deref().unwrap_or(""))),
+        )?;
         Ok(Self {
-            client: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(20))
-                .build()?,
-            root,
-            username: request.username.clone().unwrap_or_default(),
-            password: request.password.clone().unwrap_or_default(),
+            endpoint,
+            transport,
         })
     }
     pub fn endpoint(&self) -> String {
-        super::reference(format!("{}\n{}", self.root, self.username).as_bytes()).sha256
+        self.endpoint.endpoint_id()
     }
     fn request(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder> {
-        ensure!(
-            crate::inventory::valid_path(path.trim_end_matches('/')),
-            "清理路径无效"
-        );
-        let mut url = self.root.clone();
-        {
-            let mut segments = url
-                .path_segments_mut()
-                .map_err(|_| anyhow!("同步地址无效"))?;
-            segments.pop_if_empty();
-            for part in path.split('/') {
-                segments.push(part);
-            }
-        }
-        let mut request = self.client.request(method, url);
-        if !self.username.is_empty() {
-            request = request.basic_auth(&self.username, Some(&self.password));
-        }
-        Ok(request)
+        let rel = path.strip_suffix('/').unwrap_or(path);
+        ensure!(!rel.is_empty(), "清理路径无效");
+        let url = self
+            .endpoint
+            .url_for(rel, path.ends_with('/'))
+            .map_err(|_| anyhow!("清理路径无效"))?;
+        Ok(self.transport.request(method, url))
     }
     pub async fn get(&self, path: &str, limit: usize) -> Result<Option<Read>> {
-        let mut response = self
+        let response = self
             .request(Method::GET, path)?
             .send()
             .await
@@ -81,28 +53,15 @@ impl Dav {
             "读取清理对象失败：HTTP {}",
             response.status().as_u16()
         );
-        ensure!(
-            response.content_length().is_none_or(|n| n <= limit as u64),
-            "清理对象超过大小限制"
-        );
         let etag = response
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .filter(|v| !v.is_empty() && !v.starts_with("W/"))
             .map(str::to_owned);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        let bytes = read_bounded_body(response, limit)
             .await
-            .map_err(|_| anyhow!("清理对象读取中断"))?
-        {
-            ensure!(
-                bytes.len().saturating_add(chunk.len()) <= limit,
-                "清理对象超过大小限制"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
+            .map_err(|e| e.message("清理对象超过大小限制", "清理对象读取中断"))?;
         Ok(Some(Read { bytes, etag }))
     }
     // Conditions are defense in depth, not proof of server-side atomicity.
@@ -112,13 +71,15 @@ impl Dav {
         if let Some(tag) = &old.etag {
             request = request.header(reqwest::header::IF_MATCH, tag);
         }
-        request
+        let response = request
             .body(bytes.clone())
             .send()
             .await
-            .map_err(|_| anyhow!("清单提交结果未确认，请重新扫描；备份已保留"))?
-            .error_for_status()
-            .map_err(|_| anyhow!("清单更新失败或已变化，请重新扫描"))?;
+            .map_err(|_| anyhow!("清单提交结果未确认，请重新扫描；备份已保留"))?;
+        ensure!(
+            response.status().is_success(),
+            "清单更新失败或已变化，请重新扫描"
+        );
         ensure!(
             self.get(super::REMOTE_MANIFEST, super::MAX_MANIFEST)
                 .await?

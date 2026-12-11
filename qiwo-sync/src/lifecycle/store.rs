@@ -1,10 +1,10 @@
 //! The management store is disjoint from all v1 paths. Initialization and writes
 //! require validated server capabilities; physical DELETE is never used.
 use super::{ManagedState, Plan, TransportProfile};
+use crate::dav_transport::{DavEndpoint, DavTransport, TimeoutProfile, read_bounded_body};
 use anyhow::{Result, anyhow, bail, ensure};
 use chrono::Utc;
-use reqwest::{Client, StatusCode, Url};
-use std::time::Duration;
+use reqwest::{Method, StatusCode, Url};
 
 mod compatible;
 mod objects;
@@ -16,36 +16,32 @@ pub const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct Store {
     journal_root: Option<std::path::PathBuf>,
-    client: Client,
+    transport: DavTransport,
+    endpoint: DavEndpoint,
     url: Url,
-    credentials: Option<(String, String)>,
 }
 impl Store {
     pub fn new(sync_root: &str, username: &str, password: &str) -> Result<Self> {
-        let mut url = Url::parse(sync_root).map_err(|_| anyhow!("管理目录地址无效"))?;
-        ensure!(
-            matches!(url.scheme(), "http" | "https")
-                && url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "管理目录地址无效"
-        );
-        url.path_segments_mut()
-            .map_err(|_| anyhow!("管理目录地址无效"))?
-            .pop_if_empty()
-            .push(".qiwo-managed-v2")
-            .push("state.json");
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            .build()?;
+        Self::with_profile(sync_root, username, password, TimeoutProfile::Metadata)
+    }
+    pub(super) fn with_profile(
+        sync_root: &str,
+        username: &str,
+        password: &str,
+        profile: TimeoutProfile,
+    ) -> Result<Self> {
+        let endpoint =
+            DavEndpoint::new(sync_root, username).map_err(|_| anyhow!("管理目录地址无效"))?;
+        let url = endpoint.url_for(".qiwo-managed-v2/state.json", false)?;
+        let transport = DavTransport::new(
+            profile,
+            (!username.is_empty()).then_some((username, password)),
+        )?;
         Ok(Self {
             journal_root: None,
-            client,
+            endpoint,
+            transport,
             url,
-            credentials: (!username.is_empty()).then(|| (username.into(), password.into())),
         })
     }
     pub fn with_journal(mut self, root: &std::path::Path) -> Self {
@@ -74,21 +70,7 @@ impl Store {
         Ok(())
     }
     pub fn endpoint_id(&self) -> String {
-        super::hash(&(
-            self.url.as_str(),
-            self.credentials
-                .as_ref()
-                .map(|(user, _)| user.as_str())
-                .unwrap_or(""),
-        ))
-        .expect("serializable endpoint")
-    }
-    fn auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some((user, password)) = &self.credentials {
-            request.basic_auth(user, Some(password))
-        } else {
-            request
-        }
+        self.endpoint.managed_id(&self.url)
     }
     pub async fn load(&self) -> Result<(ManagedState, Validator)> {
         self.load_optional()
@@ -97,8 +79,9 @@ impl Store {
     }
 
     pub async fn load_optional(&self) -> Result<Option<(ManagedState, Validator)>> {
-        let mut response = self
-            .auth(self.client.get(self.url.clone()))
+        let response = self
+            .transport
+            .request(Method::GET, self.url.clone())
             .send()
             .await
             .map_err(|_| anyhow!("读取管理状态失败"))?;
@@ -117,18 +100,9 @@ impl Store {
             .unwrap_or("")
             .to_owned();
 
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        let bytes = read_bounded_body(response, MAX_STATE_BYTES)
             .await
-            .map_err(|_| anyhow!("管理状态读取中断"))?
-        {
-            ensure!(
-                bytes.len().saturating_add(chunk.len()) <= MAX_STATE_BYTES,
-                "管理状态超出大小限制"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
+            .map_err(|e| e.message("管理状态超出大小限制", "管理状态读取中断"))?;
         let state: ManagedState =
             serde_json::from_slice(&bytes).map_err(|_| anyhow!("管理状态损坏或版本不支持"))?;
         state.validate()?;
@@ -160,7 +134,8 @@ impl Store {
             "管理记录空间已满，请先升级协议容量"
         );
         let response = self
-            .auth(self.client.put(self.url.clone()))
+            .transport
+            .request(Method::PUT, self.url.clone())
             .header(reqwest::header::IF_MATCH, &etag.value)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(bytes)
@@ -215,10 +190,12 @@ mod quarantine_tests {
     async fn known_non_atomic_endpoint_is_blocked_before_network_or_publication() {
         let mut store = Store::new("https://dav.jianguoyun.com/dav/fixture", "", "").unwrap();
         // Any accidental network path fails immediately through this dead proxy.
-        store.client = Client::builder()
-            .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
-            .build()
-            .unwrap();
+        store.transport.set_client(
+            reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+                .build()
+                .unwrap(),
+        );
         assert!(store.management_block_reason().is_some());
         for profile in [TransportProfile::Standard, TransportProfile::OpaqueMove] {
             let error = store

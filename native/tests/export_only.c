@@ -24,8 +24,27 @@ static const char* next(RimeUserDictIterator* iterator) {
 static Bool backup(const char* name) { assert(name[0] != '.'); ++backups;return !backup_fail; }
 static RimeCustomApi* get_levers(void) { return (RimeCustomApi*)&levers; }
 static RimeModule* find(const char* name) { return !strcmp(name, "levers") ? &module : 0; }
-int main(void) {
+static Bool unexpected_config_load(RimeConfig* config, const char* json) {
+  (void)config; (void)json; assert(0); return False;
+}
+static Bool unexpected_config_bool(RimeConfig* config, const char* key, Bool* value) {
+  (void)config; (void)key; (void)value; assert(0); return False;
+}
+static Bool unexpected_config_close(RimeConfig* config) {
+  (void)config; assert(0); return False;
+}
+int main(int argc, char** argv) {
   RimeApi api = {0}; RIME_STRUCT_INIT(RimeApi, api);
+  if (argc == 2) {
+    // The supplied root contains a hint. A truncated ABI must fail closed.
+    api.data_size = 0;
+    api.config_load_string = unexpected_config_load;
+    api.config_get_bool = unexpected_config_bool;
+    api.config_close = unexpected_config_close;
+    assert(qiwo_rime_has_pending_deployment(&api, argv[1]));
+    assert(!qiwo_rime_has_pending_deployment(&api, "missing-qiwo-hint-test-directory"));
+    RIME_STRUCT_INIT(RimeApi, api);
+  }
   RIME_STRUCT_INIT(RimeLeversApi, levers); RIME_STRUCT_INIT(RimeModule, module);
   api.deployer_initialize = load_modules;api.cleanup_all_sessions = cleanup;api.sync_user_data = sync_all;api.run_task = task;api.find_module = find;
   module.get_api = get_levers;

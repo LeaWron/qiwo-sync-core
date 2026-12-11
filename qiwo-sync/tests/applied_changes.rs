@@ -138,6 +138,14 @@ fn cancellation_is_scoped_and_survives_later_phase_updates() {
             .is_file()
     );
     changes::native_task(&root.0, Some(&task.id), Some("cancelled"), false).unwrap();
+    assert!(
+        !root
+            .0
+            .join(".qiwo-sync/native-cancel")
+            .join(&task.id)
+            .exists()
+    );
+    assert!(changes::native_task(&root.0, Some(&task.id), Some("network"), false).is_err());
     assert!(changes::native_task(&root.0, Some(&task.id), None, true).is_err());
 }
 
@@ -180,6 +188,7 @@ fn deployment_hint_survives_failure_and_preserves_new_generations() {
 fn orphaned_owner_is_reported_as_interrupted_after_restart() {
     let root = Root::new();
     let task = changes::native_task(&root.0, None, Some("merging"), false).unwrap();
+    assert!(changes::native_active(&task));
     let mut data = serde_json::to_value(task).unwrap();
     data["ownerStamp"] = serde_json::json!("a different process creation identity");
     fs::write(
@@ -191,6 +200,9 @@ fn orphaned_owner_is_reported_as_interrupted_after_restart() {
         changes::state(&root.0).unwrap().native_task.unwrap().phase,
         "interrupted"
     );
+    assert!(!changes::native_active(
+        &changes::native_state(&root.0).unwrap().unwrap()
+    ));
     root.put("sync/old/words.userdb.txt", b"still pending");
     assert_eq!(changes::state(&root.0).unwrap().pending_merge.len(), 1);
 }

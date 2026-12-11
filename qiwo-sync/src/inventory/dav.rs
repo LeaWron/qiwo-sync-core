@@ -1,7 +1,7 @@
 //! Bounded, read-only WebDAV traversal. Keep it separate from the writing client
 //! so inventory cannot accidentally create collections or initialize a manifest.
-use std::time::Duration;
 
+use crate::dav_transport::{DavEndpoint, DavTransport, TimeoutProfile, read_bounded_body};
 use anyhow::{Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use quick_xml::{NsReader, events::Event, name::ResolveResult};
@@ -10,9 +10,8 @@ use reqwest::{Method, StatusCode, Url};
 use super::{FileFacts, MANIFEST, valid_path};
 
 pub(crate) struct Reader {
-    client: reqwest::Client,
-    root: Url,
-    credentials: Option<(String, String)>,
+    transport: DavTransport,
+    endpoint: DavEndpoint,
 }
 
 pub(crate) struct Entry {
@@ -29,63 +28,28 @@ pub(crate) struct Listing {
 
 impl Reader {
     pub fn new(url: &str, username: &str, password: &str) -> Result<Self> {
-        let mut root = Url::parse(url).map_err(|_| anyhow!("WebDAV 地址无效"))?;
-        ensure!(
-            matches!(root.scheme(), "http" | "https")
-                && root.host_str().is_some()
-                && root.username().is_empty()
-                && root.password().is_none()
-                && root.query().is_none()
-                && root.fragment().is_none(),
-            "WebDAV 地址须为 HTTP(S)，不能包含账号、查询参数或片段"
-        );
-        if !root.path().ends_with('/') {
-            root.set_path(&format!("{}/", root.path()));
-        }
-        decoded_segments(&root)?;
-        let client = reqwest::Client::builder()
-            .user_agent("QiwoSync/1.0")
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|_| anyhow!("无法创建网络连接"))?;
+        let endpoint = DavEndpoint::new(url, username)
+            .map_err(|_| anyhow!("WebDAV 地址须为 HTTP(S)，不能包含账号、查询参数或片段"))?;
+        decoded_segments(endpoint.root())?;
+        let transport = DavTransport::new(
+            TimeoutProfile::Metadata,
+            (!username.is_empty()).then_some((username, password)),
+        )
+        .map_err(|_| anyhow!("无法创建网络连接"))?;
         Ok(Self {
-            client,
-            root,
-            credentials: (!username.is_empty()).then(|| (username.into(), password.into())),
+            endpoint,
+            transport,
         })
-    }
-
-    fn url(&self, path: &str, directory: bool) -> Result<Url> {
-        ensure!(path.is_empty() || valid_path(path), "远端路径无效");
-        let mut url = self.root.clone();
-        if !path.is_empty() {
-            let mut segments = url
-                .path_segments_mut()
-                .map_err(|_| anyhow!("远端地址无效"))?;
-            segments.pop_if_empty();
-            for part in path.split('/') {
-                segments.push(part);
-            }
-            if directory {
-                segments.push("");
-            }
-        }
-        Ok(url)
     }
 
     async fn read(&self, method: Method, url: Url, limit: usize) -> Result<Option<Vec<u8>>> {
         let listing = method.as_str() == "PROPFIND";
-        let mut request = self.client.request(method, url);
+        let mut request = self.transport.request(method, url);
         if listing {
             request = request.header("Depth", "1").header("Content-Type", "application/xml; charset=utf-8")
                 .body(r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#);
         }
-        if let Some((user, password)) = &self.credentials {
-            request = request.basic_auth(user, Some(password));
-        }
-        let mut response = request
+        let response = request
             .send()
             .await
             .map_err(|_| anyhow!("网络连接失败或超时，请检查地址与网络"))?;
@@ -104,32 +68,23 @@ impl Reader {
             "服务器返回 HTTP {}，请检查地址与账号权限",
             response.status().as_u16()
         );
-        ensure!(
-            response.content_length().is_none_or(|n| n <= limit as u64),
-            "响应超过扫描大小限制"
-        );
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        let bytes = read_bounded_body(response, limit)
             .await
-            .map_err(|_| anyhow!("读取响应失败或超时"))?
-        {
-            ensure!(
-                bytes.len().saturating_add(chunk.len()) <= limit,
-                "响应超过扫描大小限制"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
+            .map_err(|e| e.message("响应超过扫描大小限制", "读取响应失败或超时"))?;
         Ok(Some(bytes))
     }
 
     pub async fn get_manifest(&self) -> Result<Option<Vec<u8>>> {
-        self.read(Method::GET, self.url(MANIFEST, false)?, 4 * 1024 * 1024)
-            .await
+        self.read(
+            Method::GET,
+            self.endpoint.url_for(MANIFEST, false)?,
+            4 * 1024 * 1024,
+        )
+        .await
     }
 
     pub async fn list(&self, dir: &str) -> Result<Option<Listing>> {
-        let url = self.url(dir, true)?;
+        let url = self.endpoint.url_for(dir, true)?;
         let bytes = self
             .read(
                 Method::from_bytes(b"PROPFIND")?,
@@ -138,7 +93,7 @@ impl Reader {
             )
             .await?;
         bytes
-            .map(|bytes| parse_listing(&bytes, &self.root, &url))
+            .map(|bytes| parse_listing(&bytes, self.endpoint.root(), &url))
             .transpose()
     }
 }

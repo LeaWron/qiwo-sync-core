@@ -9,13 +9,21 @@ use anyhow::{Result, anyhow, ensure};
 use std::collections::BTreeSet;
 
 pub fn store(request: &SyncRequest) -> Result<Store> {
-    Ok(Store::new(
+    request_store(request, crate::dav_transport::TimeoutProfile::Transfer)
+}
+
+pub(super) fn request_store(
+    request: &SyncRequest,
+    profile: crate::dav_transport::TimeoutProfile,
+) -> Result<Store> {
+    Ok(Store::with_profile(
         request
             .remote_url
             .as_deref()
             .ok_or_else(|| anyhow!("缺少同步地址"))?,
         request.username.as_deref().unwrap_or(""),
         request.password.as_deref().unwrap_or(""),
+        profile,
     )?
     .with_journal(&request.rime_user_dir))
 }
@@ -46,7 +54,8 @@ pub async fn execute(request: &SyncRequest) -> Result<SyncSummary> {
     let (state, etag) = store.load().await?;
     baseline.verify(&store, &state, &request.device_id)?;
     local::quarantine(root, &state, &request.device_id)?;
-    let local_files = local::scan(root)?;
+    let scan_root = root.clone();
+    let local_files = tokio::task::spawn_blocking(move || local::scan(&scan_root)).await??;
     let paths: BTreeSet<_> = local_files.keys().chain(state.files.keys()).collect();
     let mut next = state.clone();
     let mut downloads = Vec::new();
@@ -95,32 +104,40 @@ pub async fn execute(request: &SyncRequest) -> Result<SyncSummary> {
         store.replace(&next, &etag).await?;
     }
     let staging = format!(".qiwo-sync/managed-staging/{}", operation_id());
-    // Stage and verify every download before replacing any local file.
-    for (path, object) in &downloads {
-        let bytes = store.read_object(object).await?;
-        local::atomic_write(root, &format!("{staging}/{path}"), &bytes)?;
-    }
-    let (fresh, _) = store.load().await?;
-    ensure!(
-        hash(&fresh)? == hash(&next)?,
-        "云端状态在同步中改变，请重试；未导入旧快照"
-    );
-    for (path, object) in downloads {
-        let bytes = local::read(root, &format!("{staging}/{path}"), MAX_OBJECT_BYTES)?;
-        ensure!(reference(&bytes) == object, "暂存文件校验失败");
-        if local::safe_path(root, &path)?.try_exists()? {
-            local::backup(root, &path)?;
-            summary.conflicts_backed_up += 1;
+    let staging_path = local::safe_path(root, &staging)?;
+    let result = async {
+        // Stage and verify every download before replacing any local file.
+        for (path, object) in &downloads {
+            let bytes = store.read_object(object).await?;
+            local::atomic_write(root, &format!("{staging}/{path}"), &bytes)?;
         }
-        local::atomic_write(root, &path, &bytes)?;
-        summary.downloaded += 1;
+        let (fresh, _) = store.load().await?;
+        ensure!(
+            hash(&fresh)? == hash(&next)?,
+            "云端状态在同步中改变，请重试；未导入旧快照"
+        );
+        for (path, object) in downloads {
+            let bytes = local::read(root, &format!("{staging}/{path}"), MAX_OBJECT_BYTES)?;
+            ensure!(reference(&bytes) == object, "暂存文件校验失败");
+            if local::safe_path(root, &path)?.try_exists()? {
+                local::backup(root, &path)?;
+                summary.conflicts_backed_up += 1;
+            }
+            local::atomic_write(root, &path, &bytes)?;
+            summary.downloaded += 1;
+        }
+        local::quarantine(root, &fresh, &request.device_id)?;
+        baseline.files = fresh.files;
+        baseline.revision = fresh.revision;
+        baseline.save(root)?;
+        summary
+            .messages
+            .push("管理同步完成；已保留回收记录和本机恢复副本".into());
+        Ok(summary)
     }
-    local::quarantine(root, &fresh, &request.device_id)?;
-    baseline.files = fresh.files;
-    baseline.revision = fresh.revision;
-    baseline.save(root)?;
-    summary
-        .messages
-        .push("管理同步完成；已保留回收记录和本机恢复副本".into());
-    Ok(summary)
+    .await;
+    match std::fs::remove_dir_all(staging_path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => result.and(Err(e.into())),
+        _ => result,
+    }
 }

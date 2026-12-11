@@ -1,122 +1,19 @@
-/// Selects Rime files that are safe to share through WebDAV.
-///
-/// Only the *personal* layer syncs. Schemas, dictionaries, opencc data and lua
-/// ship with the installer into Rime's shared data directory and are identical
-/// on every device, so putting them on the user's WebDAV server would push
-/// ~44 MB of redistributable data per device for no benefit — and it
-/// contradicts the project rule that the main dictionary is distributed, not
-/// synced. What the user actually authors lives in `*.custom.yaml`,
-/// `custom_phrase.txt` and the `sync/` snapshots.
-///
-/// Editing `cn_dicts/` or `opencc/` directly is an advanced move and is the
-/// user's own to manage; `*.custom.yaml` is Rime's supported customisation
-/// entry point and does sync.
-///
-/// Frozen v2 personal-layer selection, shared by migration and all v2 clients.
+/// Managed sync additionally reserves its protocol directory.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FileSelector;
 
 impl FileSelector {
-    const INCLUDED_EXACT: &'static [&'static str] = &["custom_phrase.txt"];
-    const INCLUDED_EXTENSIONS: &'static [&'static str] = &[".custom.yaml"];
-    const INCLUDED_DIRECTORIES: &'static [&'static str] = &["sync/"];
-    const EXCLUDED_DIRECTORIES: &'static [&'static str] =
-        &[".git/", ".qiwo-sync/", ".qiwo-managed-v2/", "build/"];
-    // `.bin` already covers `.table.bin` and `.reverse.bin`; `.qiwo-part` is the
-    // staging suffix left behind by an interrupted download.
-    const EXCLUDED_EXTENSIONS: &'static [&'static str] = &[".bin", ".qiwo-part"];
-    const EXCLUDED_SUFFIXES: &'static [&'static str] = &[".userdb"];
-    // Rime also copies these into sync/<id>/ during export. They remain
-    // device-local even there (user.yaml includes the auto-spacing preference).
-    const EXCLUDED_FILES: &'static [&'static str] =
-        &["user.yaml", "installation.yaml", "qiwo-corrector-debug.txt"];
-
-    pub fn should_sync(&self, relative_path: &str) -> bool {
-        let path = relative_path
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .to_owned();
-        let lower = path.to_lowercase();
-        if Self::EXCLUDED_FILES.contains(&lower.rsplit('/').next().unwrap_or(&lower)) {
-            return false;
-        }
-
-        // 排除特定目录
-        if Self::EXCLUDED_DIRECTORIES
-            .iter()
-            .any(|d| lower.starts_with(d))
-        {
-            return false;
-        }
-
-        // 排除路径中包含 .userdb 的目录段
-        if lower.split('/').any(|seg| seg.ends_with(".userdb")) {
-            return false;
-        }
-
-        // 排除后缀和扩展名
-        if Self::EXCLUDED_SUFFIXES.iter().any(|s| lower.ends_with(s))
-            || Self::EXCLUDED_EXTENSIONS.iter().any(|e| lower.ends_with(e))
-        {
-            return false;
-        }
-
-        // 精确文件名匹配
-        let file_name = path.rsplit('/').next().unwrap_or(&path);
-        if Self::INCLUDED_EXACT
-            .iter()
-            .any(|e| e.eq_ignore_ascii_case(file_name))
-        {
-            return true;
-        }
-
-        // 扩展名匹配
-        if Self::INCLUDED_EXTENSIONS.iter().any(|e| lower.ends_with(e)) {
-            return true;
-        }
-
-        // 目录匹配
-        if Self::INCLUDED_DIRECTORIES
-            .iter()
-            .any(|d| lower.starts_with(d))
-        {
-            return true;
-        }
-
-        false
+    pub fn should_sync(&self, path: &str) -> bool {
+        !Self::reserved(path) && crate::file_selector::FileSelector.should_sync(path)
     }
-
-    /// Whether a directory can contain anything [`Self::should_sync`] accepts.
-    ///
-    /// Used to prune the scan. Derived from the same two lists rather than
-    /// hard-coded, so it stays correct if the include set changes: a directory
-    /// is worth entering only when it lies on the path to an included
-    /// directory, in either direction.
-    pub fn should_descend(&self, relative_dir: &str) -> bool {
-        let dir = relative_dir
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .to_owned();
-        if dir.is_empty() {
-            return true;
-        }
-
-        let lower = format!("{}/", dir.to_lowercase());
-
-        if Self::EXCLUDED_DIRECTORIES
-            .iter()
-            .any(|d| lower.starts_with(d))
-        {
-            return false;
-        }
-
-        if lower.split('/').any(|seg| seg.ends_with(".userdb")) {
-            return false;
-        }
-
-        Self::INCLUDED_DIRECTORIES
-            .iter()
-            .any(|d| lower.starts_with(d) || d.starts_with(&lower))
+    pub fn should_descend(&self, path: &str) -> bool {
+        !Self::reserved(path) && crate::file_selector::FileSelector.should_descend(path)
+    }
+    fn reserved(path: &str) -> bool {
+        path.trim_start_matches(['/', '\\'])
+            .split(['/', '\\'])
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".qiwo-managed-v2"))
     }
 }
 
@@ -155,6 +52,7 @@ mod tests {
     fn test_should_sync_exact_files() {
         let fs = FileSelector;
         assert!(fs.should_sync("custom_phrase.txt"));
+        assert!(fs.should_sync("qiwo_fuzzy_enabled.yaml"));
         assert!(fs.should_sync("rime_frost.custom.yaml"));
         assert!(fs.should_sync("symbols.custom.yaml"));
     }

@@ -237,7 +237,7 @@ pub async fn execute(request: &SyncRequest, plan: &Plan) -> Result<Report> {
     let _guard = crate::operation::Guard::acquire(&request.rime_user_dir)?;
     if let Some(task) = crate::changes::native_state(&request.rime_user_dir)? {
         ensure!(
-            matches!(task.phase.as_str(), "succeeded" | "failed" | "cancelled"),
+            !crate::changes::native_active(&task),
             "同步、词库合并或部署任务正在执行"
         );
     }

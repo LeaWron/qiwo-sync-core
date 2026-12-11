@@ -17,7 +17,9 @@ pub fn reference(bytes: &[u8]) -> ObjectRef {
 
 impl Store {
     pub(super) fn managed_url(&self, path: &str) -> Result<Url> {
-        Ok(self.url.join(path)?)
+        let rel = format!(".qiwo-managed-v2/{path}");
+        self.endpoint
+            .url_for(rel.strip_suffix('/').unwrap_or(&rel), rel.ends_with('/'))
     }
     pub(super) async fn read_at(&self, url: Url, limit: usize) -> Result<(Vec<u8>, String)> {
         self.read_optional_at(url, limit)
@@ -29,8 +31,9 @@ impl Store {
         url: Url,
         limit: usize,
     ) -> Result<Option<(Vec<u8>, String)>> {
-        let mut response = self
-            .auth(self.client.get(url))
+        let response = self
+            .transport
+            .request(Method::GET, url)
             .send()
             .await
             .map_err(|_| anyhow!("读取对象失败"))?;
@@ -48,18 +51,9 @@ impl Store {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_owned();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        let bytes = crate::dav_transport::read_bounded_body(response, limit)
             .await
-            .map_err(|_| anyhow!("对象读取中断"))?
-        {
-            ensure!(
-                bytes.len().saturating_add(chunk.len()) <= limit,
-                "对象超过大小限制"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
+            .map_err(|e| e.message("对象超过大小限制", "对象读取中断"))?;
         Ok(Some((bytes, etag)))
     }
     pub async fn read_object(&self, object: &ObjectRef) -> Result<Vec<u8>> {
@@ -95,9 +89,10 @@ impl Store {
             return Ok(object);
         }
         let response = self
-            .auth(
-                self.client
-                    .put(self.managed_url(&format!("objects/{}", object.sha256))?),
+            .transport
+            .request(
+                Method::PUT,
+                self.managed_url(&format!("objects/{}", object.sha256))?,
             )
             .header(reqwest::header::IF_NONE_MATCH, "*")
             .body(bytes)
@@ -121,21 +116,13 @@ impl Store {
     }
     pub async fn read_legacy(&self, path: &str) -> Result<Vec<u8>> {
         ensure!(managed_path(path), "旧文件路径不允许迁移");
-        let mut url = self.url.clone();
-        let mut segments = url.path_segments_mut().map_err(|_| anyhow!("路径无效"))?;
-        segments.pop().pop();
-        for segment in path.split('/') {
-            segments.push(segment);
-        }
-        drop(segments);
+        let url = self.endpoint.url_for(path, false)?;
         self.read_at(url, MAX_OBJECT_BYTES).await.map(|v| v.0)
     }
     pub(super) async fn collection(&self, path: &str) -> Result<()> {
         let response = self
-            .auth(
-                self.client
-                    .request(Method::from_bytes(b"MKCOL")?, self.managed_url(path)?),
-            )
+            .transport
+            .request(Method::from_bytes(b"MKCOL")?, self.managed_url(path)?)
             .send()
             .await
             .map_err(|_| anyhow!("创建管理目录失败"))?;
@@ -153,12 +140,13 @@ impl Store {
     /// there is deliberately no DELETE or physical purge in the management API.
     pub async fn prepare_namespace(&self, probe_id: &str) -> Result<()> {
         ensure!(super::super::identifier(probe_id), "探测 ID 无效");
-        self.collection("./").await?;
+        self.collection("").await?;
         self.collection("objects/").await?;
         self.collection("probes/").await?;
         let url = self.managed_url(&format!("probes/{probe_id}"))?;
         let send = |body: &'static str, header, value: String| {
-            self.auth(self.client.put(url.clone()))
+            self.transport
+                .request(Method::PUT, url.clone())
                 .header(header, value)
                 .body(body)
                 .send()
@@ -226,7 +214,8 @@ impl Store {
             return Ok(());
         }
         let response = self
-            .auth(self.client.put(self.url.clone()))
+            .transport
+            .request(Method::PUT, self.url.clone())
             .header(reqwest::header::IF_NONE_MATCH, "*")
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(bytes)

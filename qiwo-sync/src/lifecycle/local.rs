@@ -2,7 +2,7 @@
 //! frontend must serialize all calls with export/import and identity changes.
 use super::{
     ManagedState, ObjectRef, TransportProfile, check_files, identifier, operation_id, owner,
-    store::{MAX_OBJECT_BYTES, Store, reference},
+    store::{MAX_OBJECT_BYTES, Store},
 };
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
@@ -76,10 +76,15 @@ pub fn atomic_write(root: &Path, relative: &str, bytes: &[u8]) -> Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temp, &path)?;
+    let result = (move || {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })()
+    .and_then(|()| fs::rename(&temp, &path));
+    if let Err(error) = result {
+        let _ = fs::remove_file(temp);
+        return Err(error.into());
+    }
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
     Ok(())
@@ -265,9 +270,17 @@ pub fn scan(root: &Path) -> Result<BTreeMap<String, ObjectRef>> {
             .replace('\\', "/");
         if selector.should_sync(&path) {
             ensure!(super::managed_path(&path), "文件路径不支持管理");
+            use sha2::{Digest, Sha256};
+            let file = fs::File::open(safe_path(root, &path)?)?;
+            let mut digest = Sha256::new();
+            let size = std::io::copy(&mut file.take(MAX_OBJECT_BYTES as u64 + 1), &mut digest)?;
+            ensure!(size <= MAX_OBJECT_BYTES as u64, "本机文件超过大小限制");
             files.insert(
-                path.clone(),
-                reference(&read(root, &path, MAX_OBJECT_BYTES)?),
+                path,
+                ObjectRef {
+                    size,
+                    sha256: format!("{:x}", digest.finalize()),
+                },
             );
             ensure!(files.len() <= super::MAX_ENTRIES, "本机文件数量超过限制");
         }

@@ -39,7 +39,7 @@ pub async fn run(request: &SyncRequest, job: &Job) -> Result<()> {
         crate::cleanup::execute(request, plan).await?;
         return Ok(());
     }
-    let store = transfer::store(request)?;
+    let store = transfer::request_store(request, crate::dav_transport::TimeoutProfile::Metadata)?;
     store.ensure_management_writable()?;
     let root = &request.rime_user_dir;
     match job {

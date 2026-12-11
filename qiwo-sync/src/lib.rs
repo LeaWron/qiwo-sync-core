@@ -10,6 +10,7 @@ mod paths;
 mod process_owner;
 pub mod sync_engine;
 pub mod types;
+pub(crate) mod dav_transport;
 pub mod webdav_client;
 
 use std::ffi::{CStr, CString};
@@ -29,28 +30,34 @@ pub(crate) fn error_json(message: impl std::fmt::Display) -> String {
 
 /// C API: Execute sync operation.
 /// Takes a JSON request string, returns a JSON result string.
-/// Caller must free the returned string with free_c_string().
+/// Caller must free the returned string with qiwo_sync_free_string().
 ///
 /// # Safety
-/// `json_request` must be a valid null-terminated UTF-8 string.
+/// `json_request` must be null or a valid null-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qiwo_sync(json_request: *const c_char) -> *mut c_char {
-    let c_str = unsafe { CStr::from_ptr(json_request) };
-    let request_str = match c_str.to_str() {
-        Ok(s) => s,
-        Err(e) => {
-            return to_c_string(&error_json(format!("Invalid UTF-8: {e}")));
-        }
-    };
+    if json_request.is_null() {
+        return to_c_string(&error_json("Null request"));
+    }
+    std::panic::catch_unwind(|| {
+        let c_str = unsafe { CStr::from_ptr(json_request) };
+        let request_str = match c_str.to_str() {
+            Ok(s) => s,
+            Err(e) => {
+                return to_c_string(&error_json(format!("Invalid UTF-8: {e}")));
+            }
+        };
 
-    let request: SyncRequest = match serde_json::from_str(request_str) {
-        Ok(r) => r,
-        Err(e) => {
-            return to_c_string(&error_json(format!("Parse request: {e}")));
-        }
-    };
+        let request: SyncRequest = match serde_json::from_str(request_str) {
+            Ok(r) => r,
+            Err(e) => {
+                return to_c_string(&error_json(format!("Parse request: {e}")));
+            }
+        };
 
-    to_c_string(&run_sync(request))
+        to_c_string(&run_sync(request))
+    })
+    .unwrap_or_else(|_| to_c_string(&error_json("Sync panicked")))
 }
 
 /// Runs one sync request on a private runtime and returns the JSON payload.
@@ -101,6 +108,29 @@ fn to_c_string(s: &str) -> *mut c_char {
 #[cfg(test)]
 mod tests {
     use super::error_json;
+
+    #[test]
+    fn null_request_returns_json() {
+        unsafe {
+            let ptr = super::qiwo_sync(std::ptr::null());
+            let json: serde_json::Value =
+                serde_json::from_slice(std::ffi::CStr::from_ptr(ptr).to_bytes()).unwrap();
+            super::qiwo_sync_free_string(ptr);
+            assert_eq!(json["error"], "Null request");
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_runtime_panic_returns_json_to_ffi_caller() {
+        let request = std::ffi::CString::new(r#"{"frontend":"weasel","rimeUserDir":"/","deviceId":"test","mode":"pull","dryRun":true}"#).unwrap();
+        unsafe {
+            let ptr = super::qiwo_sync(request.as_ptr());
+            let result: serde_json::Value =
+                serde_json::from_slice(std::ffi::CStr::from_ptr(ptr).to_bytes()).unwrap();
+            super::qiwo_sync_free_string(ptr);
+            assert_eq!(result["error"], "Sync panicked");
+        }
+    }
 
     /// The old hand-written `format!(r#"{{"error":"{}"}}"#, e)` template produced
     /// invalid JSON for every one of these — they are real error strings this
