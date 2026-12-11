@@ -33,7 +33,8 @@ impl FileSelector {
 
     pub fn should_sync(&self, relative_path: &str) -> bool {
         let path = relative_path.replace('\\', "/");
-        if !crate::inventory::valid_path(&path) {
+        let check = path.strip_suffix('/').unwrap_or(&path);
+        if !crate::inventory::valid_path(check) {
             return false;
         }
         let lower = path.to_lowercase();
@@ -162,6 +163,22 @@ mod tests {
         let fs = FileSelector;
         // Rime sync_user_data() exports .userdb.txt files under sync/<device>/
         assert!(fs.should_sync("sync/my-device/rime_frost.userdb.txt"));
+    }
+
+    #[test]
+    fn validates_sync_directory_probes() {
+        let fs = FileSelector;
+        assert!(fs.should_sync("sync/"));
+        assert!(fs.should_sync("sync/device-a/"));
+        for path in [
+            "sync//",
+            "/sync/",
+            "sync/../x/",
+            "sync/../a/",
+            "sync/../../evil.custom.yaml",
+        ] {
+            assert!(!fs.should_sync(path), "{path}");
+        }
     }
 
     #[test]

@@ -304,6 +304,23 @@ fn unsupported_listing_preserves_local_and_manifest_without_claiming_missing() {
 }
 
 #[test]
+fn scans_local_device_snapshot_when_remote_is_missing() {
+    let temp = Temp::new();
+    let path = "sync/other-device/words.userdb.txt";
+    temp.write(path, "snapshot");
+    let server = Server::new(Routes::new());
+    let result = run(&server, &temp.0);
+    assert_eq!(result.remote_status, "missing");
+    assert!(result.local_complete);
+    assert!(
+        result
+            .files
+            .iter()
+            .any(|f| f.path == path && f.local.is_some())
+    );
+}
+
+#[test]
 fn absent_remote_and_local_directories_are_not_initialized() {
     let temp = Temp::new();
     let root = temp.0.join("absent");
