@@ -17,7 +17,8 @@
 pub struct FileSelector;
 
 impl FileSelector {
-    const INCLUDED_EXACT: &'static [&'static str] = &["custom_phrase.txt", "qiwo_fuzzy_enabled.yaml"];
+    const INCLUDED_EXACT: &'static [&'static str] =
+        &["custom_phrase.txt", "qiwo_fuzzy_enabled.yaml"];
     const INCLUDED_EXTENSIONS: &'static [&'static str] = &[".custom.yaml"];
     const INCLUDED_DIRECTORIES: &'static [&'static str] = &["sync/"];
     const EXCLUDED_DIRECTORIES: &'static [&'static str] = &[".git/", ".qiwo-sync/", "build/"];

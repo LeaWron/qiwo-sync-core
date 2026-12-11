@@ -1,5 +1,6 @@
 pub mod changes;
 pub mod cleanup;
+pub(crate) mod dav_transport;
 pub mod file_selector;
 pub mod frost_init;
 pub mod installation;
@@ -10,7 +11,6 @@ mod paths;
 mod process_owner;
 pub mod sync_engine;
 pub mod types;
-pub(crate) mod dav_transport;
 pub mod webdav_client;
 
 use std::ffi::{CStr, CString};
